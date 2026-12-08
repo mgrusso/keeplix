@@ -72,6 +72,23 @@ defmodule Keeplix.MultipartCompleteTest do
     assert {:error, :no_such_upload} = Storage.complete_multipart(id, [1])
   end
 
+  test "concurrent complete calls for the same upload_id serialize and replay", %{bucket: bucket} do
+    {:ok, id} = Storage.create_multipart(bucket, "concurrent.bin")
+    {:ok, _} = Storage.upload_part(id, 1, String.duplicate("a", 1024))
+    {:ok, _} = Storage.upload_part(id, 2, String.duplicate("b", 1024))
+
+    tasks =
+      for _ <- 1..2 do
+        Task.async(fn -> Storage.complete_multipart(id, [1, 2]) end)
+      end
+
+    results = Task.await_many(tasks, 10_000)
+    assert [{:ok, first}, {:ok, second}] = results
+    assert first.etag == second.etag
+    assert first.version_id == second.version_id
+    assert {:ok, %{size: 2048}} = Storage.stat_object(bucket, "concurrent.bin")
+  end
+
   test "unknown upload ids still fail", %{bucket: _bucket} do
     assert {:error, :no_such_upload} =
              Storage.complete_multipart("0123456789abcdef0123456789abcdef", [1])

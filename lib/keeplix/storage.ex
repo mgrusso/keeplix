@@ -1774,12 +1774,21 @@ defmodule Keeplix.Storage do
           {:ok, %{etag: String.t(), path: String.t(), version_id: String.t()}}
           | {:error, :no_such_upload | :invalid_part | :object_too_large | :invalid_key}
   def complete_multipart(upload_id, ordered_part_numbers) do
-    case multipart_meta(upload_id) do
-      {:ok, meta} -> do_complete_multipart(upload_id, meta, ordered_part_numbers)
-      # The upload directory is gone: either a retried Complete after a
-      # successful one (client timeout, then retry) or a bogus ID. Replay
-      # the stored receipt when the object is verifiably complete.
-      {:error, :no_such_upload} -> replay_completed_upload(upload_id)
+    if valid_upload_id?(upload_id) do
+      :global.trans(
+        {{__MODULE__, :complete_multipart, upload_id}, self()},
+        fn ->
+          case multipart_meta(upload_id) do
+            {:ok, meta} -> do_complete_multipart(upload_id, meta, ordered_part_numbers)
+            # The upload directory is gone: either a retried Complete after a
+            # successful one (client timeout, then retry) or a bogus ID. Replay
+            # the stored receipt when the object is verifiably complete.
+            {:error, :no_such_upload} -> replay_completed_upload(upload_id)
+          end
+        end
+      )
+    else
+      {:error, :no_such_upload}
     end
   end
 
@@ -1957,14 +1966,15 @@ defmodule Keeplix.Storage do
 
   defp concat_parts(part_paths, dest) do
     atomic_write(dest, fn tmp ->
-      {:ok, out} = File.open(tmp, [:write, :binary])
+      {:ok, out} = :file.open(String.to_charlist(tmp), [:write, :binary, :raw])
 
       try do
-        Enum.map(part_paths, fn part_path ->
-          File.stream!(part_path, 1024 * 1024) |> Enum.each(&IO.binwrite(out, &1))
+        Enum.each(part_paths, fn part_path ->
+          File.stream!(part_path, 4 * 1024 * 1024)
+          |> Enum.each(fn chunk -> :ok = :file.write(out, chunk) end)
         end)
       after
-        File.close(out)
+        :file.close(out)
       end
     end)
   end
